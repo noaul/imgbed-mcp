@@ -1,0 +1,16 @@
+node_modules/
+dist/
+test/
+.env
+.env.*
+.cf-secrets*.json
+.dev.vars*
+.cloudflare/
+.wrangler/
+.git/
+*.log
+README.md
+cloudflare.config.ts
+docker-compose.yml
+Dockerfile
+.dockerignore

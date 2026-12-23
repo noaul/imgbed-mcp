@@ -1,0 +1,22 @@
+services:
+  imgbed-mcp:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: imgbed-mcp:local
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      MCP_TRANSPORT: http
+      MCP_HOST: 0.0.0.0
+      PORT: "3789"
+    ports:
+      - "127.0.0.1:${PORT:-3789}:3789"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=16m

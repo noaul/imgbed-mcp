@@ -1,0 +1,11 @@
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+*.log
+.cloudflare/
+.wrangler/
+.dev.vars*
+.cf-secrets*.json
+!.cf-secrets.example.json
