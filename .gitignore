@@ -9,3 +9,5 @@ dist/
 .dev.vars*
 .cf-secrets*.json
 !.cf-secrets.example.json
+
+.imgbed-mcp/

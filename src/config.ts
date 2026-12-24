@@ -2,6 +2,10 @@ import { z } from "zod";
 import { isAbsolute } from "node:path";
 import { Buffer } from "node:buffer";
 
+export const ALL_SCOPES = ["read", "upload", "tags", "move"] as const;
+export type Scope = (typeof ALL_SCOPES)[number];
+
+const scopeEnum = z.enum(ALL_SCOPES);
 const channel = z.enum(["telegram", "cfr2", "s3", "discord", "huggingface", "webdav"]);
 export type Channel = z.infer<typeof channel>;
 export const MAX_IMAGE = 8 * 1024 * 1024;
@@ -29,6 +33,26 @@ export function pathOf(value: string, directory = false) {
   return value;
 }
 
+function parsePublicOrigin(raw?: string): string | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+  if (!URL.canParse(trimmed)) {
+    throw new InputError("MCP_PUBLIC_URL 必须是合法的 HTTP 或 HTTPS 根地址。");
+  }
+  const parsed = new URL(trimmed);
+  if (
+    (parsed.protocol !== "https:" && parsed.protocol !== "http:") ||
+    parsed.pathname !== "/" ||
+    parsed.username ||
+    parsed.password ||
+    parsed.search ||
+    parsed.hash
+  ) {
+    throw new InputError("MCP_PUBLIC_URL 必须是合法的 HTTP 或 HTTPS 根地址。");
+  }
+  return parsed.origin;
+}
+
 export function config(env: Record<string, string | undefined>) {
   if (!env.IMGBED_URL || !URL.canParse(env.IMGBED_URL)) throw new InputError("请配置 IMGBED_URL。");
   const base = new URL(env.IMGBED_URL);
@@ -42,19 +66,65 @@ export function config(env: Record<string, string | undefined>) {
   ) {
     throw new InputError("IMGBED_URL 必须是图床 HTTPS 根地址。");
   }
-  const token = env.IMGBED_TOKEN?.trim();
-  if (!token || !/^[!-~]+$/.test(token)) throw new InputError("请设置图床 IMGBED_TOKEN。");
+  const publicRead = env.IMGBED_PUBLIC_READ === "1";
+  const token = env.IMGBED_TOKEN?.trim() || "";
+  if (publicRead && token) throw new InputError("公开模式不能同时配置 IMGBED_TOKEN。");
+  if (!publicRead && !/^[!-~]+$/.test(token)) throw new InputError("请设置图床 IMGBED_TOKEN。");
   const mode = z.enum(["stdio", "http"]).parse(env.MCP_TRANSPORT || "stdio");
+
   const key = env.MCP_API_KEY || "";
-  if (mode === "http" && (!/^[!-~]{32,256}$/.test(key) || key === token)) {
-    throw new InputError("HTTP 需要单独配置至少 32 位的 MCP_API_KEY。");
+  const adminPassword = env.MCP_ADMIN_PASSWORD || "";
+  if (mode === "http") {
+    if (key && (!/^[!-~]{32,256}$/.test(key) || key === token)) {
+      throw new InputError("HTTP 需要单独配置至少 32 位的 MCP_API_KEY。");
+    }
+    if (
+      adminPassword &&
+      (adminPassword.length < 10 ||
+        adminPassword.length > 256 ||
+        /[\u0000-\u001f\u007f]/.test(adminPassword) ||
+        adminPassword.trim().length < 10 ||
+        adminPassword === key ||
+        adminPassword === token)
+    ) {
+      throw new InputError("MCP_ADMIN_PASSWORD 至少需要 10 位有效字符，且不能与其他凭据相同。");
+    }
+    if (!key && !adminPassword) {
+      throw new InputError("HTTP 需要独立的 MCP_API_KEY 或网页授权密码。");
+    }
   }
+
+  const publicUrl = parsePublicOrigin(env.MCP_PUBLIC_URL);
   const permissions = new Set(
-    z
-      .array(z.enum(["read", "upload", "tags", "move"]))
-      .parse((env.IMGBED_SCOPES || "read").split(",").map((x) => x.trim())),
+    z.array(scopeEnum).parse((env.IMGBED_SCOPES || "read").split(",").map((x) => x.trim())),
   );
-  if (mode === "http" && env.IMGBED_LOCAL_DIR) throw new InputError("HTTP 模式不支持读取本地文件。");
+  const callbacks = (
+    env.MCP_REDIRECT_URIS || "https://chatgpt.com/connector_platform_oauth_redirect"
+  )
+    .split(",")
+    .map((x) => x.trim());
+  if (publicRead && (permissions.size !== 1 || !permissions.has("read"))) {
+    throw new InputError("公开图床模式仅支持 read。");
+  }
+  if (mode === "http" && adminPassword) {
+    if (!publicUrl?.startsWith("https://") || !permissions.has("read")) {
+      throw new InputError("网页授权需要 HTTPS 的 MCP_PUBLIC_URL 和 read 权限。");
+    }
+    for (const uri of callbacks) {
+      const url = new URL(uri);
+      if (
+        url.protocol !== "https:" ||
+        url.username ||
+        url.password ||
+        uri.includes("#") ||
+        url.search ||
+        url.href !== uri
+      )
+        throw new InputError("请配置准确的 HTTPS 回调地址。");
+    }
+  }
+  if (mode === "http" && env.IMGBED_LOCAL_DIR)
+    throw new InputError("HTTP 模式不支持读取本地文件。");
   if (env.IMGBED_LOCAL_DIR && !isAbsolute(env.IMGBED_LOCAL_DIR))
     throw new InputError("IMGBED_LOCAL_DIR 需要绝对路径。");
   if (permissions.has("upload") && !channel.safeParse(env.IMGBED_CHANNEL).success) {
@@ -66,6 +136,10 @@ export function config(env: Record<string, string | undefined>) {
     token,
     mode,
     key,
+    adminPassword,
+    publicUrl,
+    callbacks,
+    dataDir: env.IMGBED_DATA_DIR?.trim() || undefined,
     permissions,
     prefix: pathOf(env.IMGBED_PREFIX ?? "", true),
     localDir: env.IMGBED_LOCAL_DIR,

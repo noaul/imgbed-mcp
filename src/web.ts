@@ -61,8 +61,13 @@ export function healthResponse(method: string): Response {
   });
 }
 
-export function createFetchHandler(cfg: Settings, request: typeof fetch = fetch) {
-  if (cfg.mode !== "http" || !cfg.key) throw new Error("HTTP key required");
+export interface Login {
+  route(req: Request): Promise<Response>;
+  valid(header: string): boolean;
+}
+
+export function createFetchHandler(cfg: Settings, request: typeof fetch = fetch, login?: Login) {
+  if (cfg.mode !== "http" || (!cfg.key && !login)) throw new Error("HTTP key required");
   const expected = digest("Bearer " + cfg.key);
 
   return async function handleRequest(req: Request): Promise<Response> {
@@ -70,6 +75,7 @@ export function createFetchHandler(cfg: Settings, request: typeof fetch = fetch)
     if (url.pathname === "/healthz" && !url.search) {
       return healthResponse(req.method);
     }
+    if (login && url.pathname !== "/mcp") return login.route(req);
     if (url.pathname !== "/mcp" || url.search) {
       return new Response(null, { status: 404, headers: NO_STORE });
     }
@@ -77,10 +83,18 @@ export function createFetchHandler(cfg: Settings, request: typeof fetch = fetch)
       return new Response(null, { status: 403, headers: NO_STORE });
     }
     const auth = req.headers.get("authorization") ?? "";
-    if (!timingSafeEqual(digest(auth), expected)) {
+    const staticKey = cfg.key && timingSafeEqual(digest(auth), expected);
+    if (!staticKey && !login?.valid(auth)) {
       return new Response(null, {
         status: 401,
-        headers: { "WWW-Authenticate": "Bearer", ...NO_STORE },
+        headers: {
+          "WWW-Authenticate": login
+            ? 'Bearer resource_metadata="' +
+              cfg.publicUrl +
+              '/.well-known/oauth-protected-resource/mcp"'
+            : "Bearer",
+          ...NO_STORE,
+        },
       });
     }
     if (req.method !== "POST") {
@@ -102,7 +116,8 @@ export function createFetchHandler(cfg: Settings, request: typeof fetch = fetch)
       return new Response(null, { status, headers: NO_STORE });
     }
 
-    const server = createMcp(cfg, request);
+    // Browser grants never inherit write permissions from an administrator key.
+    const server = createMcp(staticKey ? cfg : { ...cfg, permissions: new Set(["read"]) }, request);
     const transport = new WebStandardStreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
       enableJsonResponse: true,

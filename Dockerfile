@@ -1,4 +1,5 @@
-FROM node:22-alpine AS builder
+ARG NODE_IMAGE=node:22-alpine
+FROM ${NODE_IMAGE} AS builder
 
 WORKDIR /app
 
@@ -8,7 +9,7 @@ RUN npm ci --ignore-scripts
 COPY src ./src
 RUN npm run build
 
-FROM node:22-alpine
+FROM ${NODE_IMAGE}
 
 WORKDIR /app
 
@@ -22,6 +23,7 @@ RUN npm ci --omit=dev --ignore-scripts && npm cache clean --force
 
 COPY --from=builder /app/dist ./dist
 
+RUN mkdir /app/oauth && chown node:node /app/oauth && chmod 700 /app/oauth
 USER node
 EXPOSE 3789
 

@@ -54,9 +54,10 @@ export class ImgBed {
   }
 
   private async json(path: string, query: Record<string, string>, body?: FormData | object) {
+    if (!this.cfg.token && (body || path !== "/api/manage/list")) throw new InputError("仅支持公开列表。");
     const url = new URL(path, this.cfg.origin);
     url.search = new URLSearchParams(query).toString();
-    const headers = new Headers({ authorization: "Bearer " + this.cfg.token });
+    const headers = new Headers(this.cfg.token ? { authorization: "Bearer " + this.cfg.token } : {});
     const form = body instanceof FormData;
     if (body && !form) headers.set("Content-Type", "application/json");
     const fetchFn = this.request;

@@ -11,6 +11,9 @@ services:
       MCP_TRANSPORT: http
       MCP_HOST: 0.0.0.0
       PORT: "3789"
+      IMGBED_DATA_DIR: /app/oauth
+    volumes:
+      - oauth:/app/oauth
     ports:
       - "127.0.0.1:${PORT:-3789}:3789"
     read_only: true
@@ -20,3 +23,6 @@ services:
       - no-new-privileges:true
     tmpfs:
       - /tmp:size=16m
+
+volumes:
+  oauth:
