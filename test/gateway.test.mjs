@@ -35,12 +35,13 @@ async function connect(t, settings, mock) {
   return (name, args = {}) => c.callTool({ name, arguments: args });
 }
 
-test("real stdio transport defaults to three read tools, no write or delete", async (t) => {
+test("real stdio transport defaults to four read tools, no write or delete", async (t) => {
   const c = client();
   await c.connect(new StdioClientTransport({ command: process.execPath, args: ["dist/index.js"], env }));
   t.after(() => c.close());
   assert.deepEqual((await c.listTools()).tools.map((x) => x.name).sort(), [
     "imgbed_check",
+    "imgbed_download",
     "imgbed_link",
     "imgbed_list",
   ]);
@@ -273,7 +274,21 @@ test("HTTP bearer transport authenticates, enforces limits, exposes healthz, and
     413,
   );
   await c.connect(new StreamableHTTPClientTransport(url, { requestInit: { headers } }));
-  assert.equal((await c.listTools()).tools.length, 6);
+  assert.equal((await c.listTools()).tools.length, 7);
   const result = await c.callTool({ name: "imgbed_link", arguments: { id: "pic.jpg" } });
   assert.equal(result.structuredContent.url, "https://album.invalid/file/photo/pic.jpg");
+});
+
+test("downloads return PNG content and scoped URL, reject redirects, invalid and oversized bodies", async t=>{
+  const call=await connect(t,env,async(url,opts)=>{
+    assert.equal(opts.redirect,"manual");
+    assert.equal(opts.headers,undefined);
+    assert.ok(url.startsWith("https://album.invalid/file/photo/"));
+    if(url.endsWith("redirect")) return Response.redirect("https://elsewhere.invalid");
+    const bytes=url.endsWith("big") ? new Uint8Array(8388609) : url.endsWith("fake") ? "text" : Buffer.from(mockPng,"base64");
+    return new Response(bytes,{headers:{"content-type":"image/png"}});
+  });
+  const out=await call("imgbed_download",{id:"a.png"});
+  assert.deepEqual(out.content,[{type:"image",mimeType:"image/png",data:mockPng},{type:"text",text:"https://album.invalid/file/photo/a.png"}]);
+  for (const id of ["../escape","redirect","fake","big"]) assert.ok((await call("imgbed_download",{id})).isError);
 });

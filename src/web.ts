@@ -1,7 +1,7 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { createMcp } from "./server.js";
-import type { Settings } from "./config.js";
+import type { Scope, Settings } from "./config.js";
 
 export const MAX_REQUEST_BYTES = 12 * 1024 * 1024;
 const NO_STORE = { "Cache-Control": "no-store" };
@@ -63,7 +63,7 @@ export function healthResponse(method: string): Response {
 
 export interface Login {
   route(req: Request): Promise<Response>;
-  valid(header: string): boolean;
+  permissions(header: string): Set<Scope> | undefined;
 }
 
 export function createFetchHandler(cfg: Settings, request: typeof fetch = fetch, login?: Login) {
@@ -84,7 +84,8 @@ export function createFetchHandler(cfg: Settings, request: typeof fetch = fetch,
     }
     const auth = req.headers.get("authorization") ?? "";
     const staticKey = cfg.key && timingSafeEqual(digest(auth), expected);
-    if (!staticKey && !login?.valid(auth)) {
+    const permissions = staticKey ? cfg.permissions : login?.permissions(auth);
+    if (!permissions?.size) {
       return new Response(null, {
         status: 401,
         headers: {
@@ -116,8 +117,7 @@ export function createFetchHandler(cfg: Settings, request: typeof fetch = fetch,
       return new Response(null, { status, headers: NO_STORE });
     }
 
-    // Browser grants never inherit write permissions from an administrator key.
-    const server = createMcp(staticKey ? cfg : { ...cfg, permissions: new Set(["read"]) }, request);
+    const server = createMcp({ ...cfg, permissions }, request);
     const transport = new WebStandardStreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
       enableJsonResponse: true,

@@ -14,8 +14,9 @@ const callback = "https://chatgpt.com/connector_platform_oauth_redirect";
 const pages = {};
 for (const path of ["/admin", "/admin/clients", "/admin/access"]) {
     const response = dashboard("https://mcp.example.org/mcp", "资料/插图", [
-        {id:"demo",callback,expires:Date.UTC(2027,1,28)}
-    ], path, undefined, "https://images.example.org");
+        {id:"demo",callback,expires:Date.UTC(2027,1,28)},
+        {id:"device",name:"小米手机",enabled:1,scope:"read upload",expires:Date.UTC(2027,4,12)}
+    ], path, undefined, "https://images.example.org", new Set(["read","upload","tags","move"]));
     pages["https://mcp.example.org"+path] = {
         body: await response.text(), headers: Object.fromEntries(response.headers)
     };
@@ -57,9 +58,12 @@ with sync_playwright() as runtime:
                 assert page.locator("nav [aria-current=page]").inner_text() == label
                 assert page.evaluate("document.documentElement.scrollWidth") <= width
             page.locator(".stats a").first.click()
-            assert page.get_by_text("撤销授权").is_visible()
+            assert page.get_by_text("撤销授权").count() == 2
+            assert page.get_by_text("重置 Token").is_visible()
+            if width == 1366:
+                page.screenshot(path=output / f"clients-{mode}.png")
             page.once("dialog", lambda dialog: dialog.dismiss())
-            page.get_by_text("撤销授权").click()
+            page.get_by_text("撤销授权").first.click()
             assert page.url.endswith("/admin/clients")
             page.evaluate("() => { navigator.clipboard.writeText = async () => {throw Error()} }")
             page.locator("#copy").click()

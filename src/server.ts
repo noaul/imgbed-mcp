@@ -37,7 +37,9 @@ async function execute(
           : "访问失败，请检查文件、图床地址和网络。";
     return {
       isError: true,
-      content: [{ type: "text", text: reason + (mutates ? " 写入结果请先核对，避免重复操作。" : "") }],
+      content: [
+        { type: "text", text: reason + (mutates ? " 写入结果请先核对，避免重复操作。" : "") },
+      ],
     };
   }
 }
@@ -80,6 +82,39 @@ export function createMcp(
       (args) => execute(() => api.link(args.id, args.alt)),
     );
 
+    server.registerTool(
+      "imgbed_download",
+      {
+        description:
+          "按相对文件 ID 获取图片和保存直链。支持 8 MiB 以内的 PNG、JPEG、GIF 和 WebP，其他文件请用 imgbed_link。",
+        inputSchema: { id },
+        annotations: read,
+      },
+      async ({ id }): Promise<CallToolResult> => {
+        try {
+          const { url, mimeType, data } = await api.download(id);
+          return {
+            content: [
+              { type: "image", mimeType, data },
+              { type: "text", text: url },
+            ],
+          };
+        } catch (err) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text:
+                  err instanceof InputError
+                    ? err.message
+                    : "下载失败，请检查图床或使用 imgbed_link 获取直链。",
+              },
+            ],
+          };
+        }
+      },
+    );
     server.registerTool(
       "imgbed_check",
       {
@@ -136,7 +171,10 @@ export function createMcp(
           annotations: write,
         },
         (args) =>
-          execute(async () => api.upload(await localImage(root, args.path), args.dir, args.alt), true),
+          execute(
+            async () => api.upload(await localImage(root, args.path), args.dir, args.alt),
+            true,
+          ),
       );
     }
   }
@@ -155,7 +193,8 @@ export function createMcp(
     server.registerTool(
       "imgbed_move",
       {
-        description: "移动一个文件到指定目录，旧链接可能失效。先向用户确认，确认后传 confirm=true。",
+        description:
+          "移动一个文件到指定目录，旧链接可能失效。先向用户确认，确认后传 confirm=true。",
         inputSchema: { id, dir, confirm: z.literal(true) },
         annotations: { ...write, destructiveHint: true },
       },

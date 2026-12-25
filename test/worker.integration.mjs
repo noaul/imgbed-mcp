@@ -152,6 +152,7 @@ test("Cloudflare Worker bundle runs in workerd with auth, limits, and full MCP t
   const toolNames = (await c.listTools()).tools.map((x) => x.name).sort();
   assert.deepEqual(toolNames, [
     "imgbed_check",
+    "imgbed_download",
     "imgbed_link",
     "imgbed_list",
     "imgbed_move",

@@ -41,7 +41,8 @@ test("browser authorization, PKCE, readonly tools, rotation, persistence and rev
     IMGBED_DATA_DIR: dir,
     IMGBED_TOKEN: "test",
     IMGBED_PUBLIC_READ: "",
-    IMGBED_SCOPES: "read,move,tags",
+    IMGBED_SCOPES: "read,move,tags,upload",
+    IMGBED_CHANNEL: "cfr2",
   });
   let login = new BrowserLogin(cfg);
   t.after(() => {
@@ -128,11 +129,31 @@ test("browser authorization, PKCE, readonly tools, rotation, persistence and rev
   const { result } = await (await list(first.access_token)).json();
   assert.deepEqual(result.tools.map((t) => t.name).sort(), [
     "imgbed_check",
+    "imgbed_download",
     "imgbed_link",
     "imgbed_list",
   ]);
+  const authorizeWrites = async (scope, additions) => {
+    const page = await (await start({ scope })).text();
+    const ticket = page.match(/name="ticket" value="([^"]+)"/)[1];
+    const url = new URL(
+      (await post("/authorize", { ticket, password, ...additions })).headers.get("location"),
+    );
+    return (await post("/token", { ...exchange, code: url.searchParams.get("code") })).json();
+  };
+  const restricted = await authorizeWrites("read", { move: "on", upload: "on" });
+  assert.equal(restricted.scope, "read");
+  const writable = await authorizeWrites("read upload tags move", {
+    upload: "on",
+    tags: "on",
+    move: "on",
+  });
+  assert.equal((await (await list(writable.access_token)).json()).result.tools.length, 7);
   login.close();
   login = new BrowserLogin(cfg);
+  const renewal = { client_id, grant_type: "refresh_token", refresh_token: writable.refresh_token };
+  const renewed = await (await post("/token", renewal)).json();
+  assert.equal((await (await list(renewed.access_token)).json()).result.tools.length, 7);
   const refresh = { client_id, grant_type: "refresh_token", refresh_token: first.refresh_token };
   const next = await (await post("/token", refresh)).json();
   assert.equal((await post("/token", refresh)).status, 400);
@@ -147,7 +168,24 @@ test("browser authorization, PKCE, readonly tools, rotation, persistence and rev
   assert.match(page, /href="\/admin\/clients" aria-current="page"/);
   assert.match(await (await call("/admin/access", { headers: { cookie } })).text(), /imgbed_check/);
   assert.doesNotMatch(await (await call("/admin/clients")).text(), /撤销授权/);
-  const id = page.match(/name="id" value="([^"]+)"/)[1];
+  const rows = page.split('<div class="credential">').slice(1);
+  const getId = (row) => row.match(/name="id" value="([^"]+)"/)[1];
+  const writeId = getId(rows.find((row) => row.includes("保存权限")));
+  assert.equal(
+    (await post("/admin/permissions", { id: writeId, upload: "on" }, { cookie })).status,
+    303,
+  );
+  assert.equal((await (await list(renewed.access_token)).json()).result.tools.length, 5);
+  assert.equal(
+    (await post("/admin/permissions", { id: writeId, move: "on" }, { cookie })).status,
+    400,
+  );
+  assert.equal(
+    (await post("/token", { ...refresh, scope: "read upload", refresh_token: next.refresh_token }))
+      .status,
+    400,
+  );
+  const id = getId(rows.at(-1));
   assert.equal((await post("/admin/revoke", { id })).status, 403);
   const revoked = await post("/admin/revoke", { id }, { cookie });
   assert.equal(revoked.status, 303);
@@ -209,4 +247,62 @@ test("connection test is admin-only, same-origin, readonly and never displays up
   assert.equal(calls, 2);
   await post("/admin/logout", {}, { cookie });
   assert.match(await view(), /登录管理台/);
+});
+
+test("phone API keys are scoped, hashed, editable, persistent, rotatable and revocable", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "img-key-"));
+  const cfg = config({
+    ...env,
+    IMGBED_DATA_DIR: dir,
+    IMGBED_TOKEN: "test",
+    IMGBED_PUBLIC_READ: "",
+    IMGBED_SCOPES: "read,upload,tags,move",
+    IMGBED_CHANNEL: "cfr2",
+  });
+  let login = new BrowserLogin(cfg);
+  t.after(() => {
+    login.close();
+    rmSync(dir, { force: true, recursive: true });
+  });
+  const call = (path, opts) =>
+    createFetchHandler(cfg, fetch, login)(new Request(root + path, opts));
+  let cookie = "";
+  const post = (data, origin = root, path = "/admin/device") =>
+    call(path, { method: "POST", headers: { cookie, origin }, body: new URLSearchParams(data) });
+  const auth = async () => {
+    cookie = (await post({ password }, root, "/admin")).headers.get("set-cookie").split(";")[0];
+  };
+  const clients = async () => (await call("/admin/clients", { headers: { cookie } })).text();
+  const issue = async (data) => {
+    const response = await post(data);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    return (await response.text()).match(/value="(imb_[\w-]{43})"/)[1];
+  };
+  const opts = { name: "小米手机", upload: "on" };
+  assert.equal((await post(opts)).status, 403);
+  await auth();
+  assert.equal((await post(opts, "https://another.invalid")).status, 403);
+  const token = await issue(opts);
+  const page = await clients();
+  assert.ok(!page.includes(token));
+  assert.ok(!login.db.prepare("SELECT access FROM devices").get().access.includes(token));
+  const id = page.match(/name="id" value="([^"]+)"/)[1];
+  const scopes = (k) => [...(login.permissions(k) || [])];
+  assert.deepEqual(scopes(token), ["read", "upload"]);
+  assert.deepEqual(scopes("Bearer " + token), ["read", "upload"]);
+  assert.deepEqual(scopes("Basic " + token), []);
+  login.close();
+  login = new BrowserLogin(cfg);
+  await auth();
+  assert.deepEqual(scopes(token), ["read", "upload"]);
+  await post({ ...opts, id, action: "edit", tags: "on", move: "on" });
+  assert.deepEqual(scopes(token), ["read", "upload", "tags", "move"]);
+  await post({ id, action: "toggle" });
+  assert.deepEqual(scopes(token), []);
+  await post({ id, action: "toggle" });
+  const fresh = await issue({ id, action: "rotate" });
+  assert.deepEqual(scopes(token), []);
+  assert.equal(scopes(fresh).length, 4);
+  await post({ id, kind: "device" }, root, "/admin/revoke");
+  assert.deepEqual(scopes(fresh), []);
 });

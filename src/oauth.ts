@@ -2,10 +2,11 @@ import { DatabaseSync } from "node:sqlite";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import type { Settings } from "./config.js";
+import type { Scope, Settings } from "./config.js";
 import { ImgBed } from "./client.js";
 import {
   dashboard,
+  deviceCreated,
   promptLogin,
   screens,
   type Grant,
@@ -42,6 +43,7 @@ type RequestData = {
   client: string;
   callback: string;
   challenge: string;
+  scopes: Scope[];
   state: string;
   expires: number;
 };
@@ -87,9 +89,17 @@ export class BrowserLogin {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(join(dir, "login.sqlite"));
     this.db.exec(`
+      PRAGMA foreign_keys = ON;
       CREATE TABLE IF NOT EXISTS clients (id TEXT PRIMARY KEY, callbacks TEXT NOT NULL, expires INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS grants (id TEXT PRIMARY KEY, client TEXT NOT NULL, callback TEXT NOT NULL,
         access TEXT UNIQUE NOT NULL, refresh TEXT UNIQUE NOT NULL, until INTEGER NOT NULL, expires INTEGER NOT NULL, binding TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS devices (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, access TEXT UNIQUE NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
+        scope TEXT NOT NULL, expires INTEGER NOT NULL, binding TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS grant_scopes (
+        id TEXT PRIMARY KEY REFERENCES grants(id) ON DELETE CASCADE, scope TEXT NOT NULL
+      );
     `);
   }
   close() {
@@ -102,11 +112,29 @@ export class BrowserLogin {
       JSON.stringify([this.cfg.origin, this.resource, this.cfg.prefix, this.cfg.callbacks]),
     );
   }
-  valid(header: string) {
-    if (!/^Bearer [\w-]{43}$/i.test(header)) return false;
-    return !!this.db
-      .prepare("SELECT 1 FROM grants WHERE access=? AND until>? AND binding=?")
+  // Grants created before write support have no scope record and remain read-only.
+  private selected(scope: string) {
+    const wanted = new Set(scope.split(" "));
+    return [...this.cfg.permissions].filter((s) => wanted.has(s));
+  }
+  permissions(header: string): Set<Scope> | undefined {
+    const key = header.replace(/^Bearer /i, "");
+    if (/^imb_[\w-]{43}$/.test(key)) {
+      const device = this.db
+        .prepare(
+          "SELECT scope FROM devices WHERE enabled=1 AND access=? AND expires>? AND binding=?",
+        )
+        .get(digest(key), Date.now(), this.binding());
+      if (device) return new Set(this.selected(String(device.scope)));
+      return;
+    }
+    if (!/^Bearer [\w-]{43}$/i.test(header)) return;
+    const row = this.db
+      .prepare(
+        "SELECT scope FROM grants LEFT JOIN grant_scopes USING(id) WHERE access=? AND until>? AND binding=?",
+      )
       .get(digest(header.slice(7)), Date.now(), this.binding());
+    if (row) return new Set(this.selected(String(row.scope ?? "read")));
   }
 
   private register(data: unknown) {
@@ -135,7 +163,7 @@ export class BrowserLogin {
         token_endpoint_auth_method: "none",
         grant_types: ["authorization_code", "refresh_token"],
         response_types: ["code"],
-        scope: "read",
+        scope: [...this.cfg.permissions].join(" "),
       },
       201,
     );
@@ -161,14 +189,16 @@ export class BrowserLogin {
       return error();
     if (this.tickets.size >= 256) return error("slow_down", 429);
     const ticket = nonce();
+    const scopes = p.get("scope") ? this.selected(p.get("scope")!) : [...this.cfg.permissions];
     this.tickets.set(ticket, {
+      scopes,
       client,
       callback,
       challenge,
       state: p.get("state") || "",
       expires: Date.now() + 300000,
     });
-    return promptLogin(this.cfg.prefix, { callback, ticket });
+    return promptLogin(this.cfg.prefix, { callback, ticket, scopes });
   }
   private token(p: URLSearchParams) {
     const client = p.get("client_id") || "",
@@ -176,6 +206,14 @@ export class BrowserLogin {
     const access = nonce(),
       refresh = nonce();
     let expires = now + lifetime;
+    let scope = "read";
+    const matches = (allowed: Scope[]) => {
+      const requested = p.get("scope")?.split(" ");
+      return (
+        !requested ||
+        (requested.length === allowed.length && allowed.every((s) => requested.includes(s)))
+      );
+    };
     const grant = p.get("grant_type");
     if (grant === "authorization_code") {
       const key = digest(p.get("code") || ""),
@@ -190,11 +228,14 @@ export class BrowserLogin {
         digest(verifier) !== rec.challenge
       )
         return error("invalid_grant");
+      if (!matches(rec.scopes)) return error("invalid_scope");
+      scope = rec.scopes.join(" ");
       this.codes.delete(key);
+      const id = nonce();
       this.db
         .prepare("INSERT INTO grants VALUES(?,?,?,?,?,?,?,?)")
         .run(
-          nonce(),
+          id,
           client,
           rec.callback,
           digest(access),
@@ -203,8 +244,18 @@ export class BrowserLogin {
           expires,
           this.binding(),
         );
+      this.db.prepare("INSERT INTO grant_scopes VALUES (?,?)").run(id, scope);
       this.db.prepare("UPDATE clients SET expires=? WHERE id=?").run(expires, client);
     } else if (grant === "refresh_token") {
+      const old = this.db
+        .prepare(
+          "SELECT scope FROM grants LEFT JOIN grant_scopes USING(id) WHERE client=? AND refresh=? AND expires>? AND binding=?",
+        )
+        .get(client, digest(p.get("refresh_token") || ""), now, this.binding());
+      if (!old) return error("invalid_grant");
+      const granted = this.selected(String(old.scope ?? "read"));
+      if (!matches(granted)) return error("invalid_scope");
+      scope = granted.join(" ");
       const row = this.db
         .prepare(
           `UPDATE grants SET access=?,refresh=?,until=min(expires,?)
@@ -226,7 +277,7 @@ export class BrowserLogin {
       access_token: access,
       refresh_token: refresh,
       token_type: "Bearer",
-      scope: "read",
+      scope,
       expires_in: Math.min(3600, Math.floor((expires - now) / 1000)),
     });
   }
@@ -250,11 +301,72 @@ export class BrowserLogin {
       this.notices.delete(admin);
       return redirect("/admin", "");
     }
+    if (path === "/admin/device" || path === "/admin/permissions") {
+      if (!this.admins.has(admin)) return error("access_denied", 403);
+      const name = p.get("name")?.trim();
+      const scopes = [...this.cfg.permissions].filter((s) => s === "read" || p.get(s) === "on");
+      const scope = scopes.join(" ");
+      const id = p.get("id") || "";
+      const args = [id, this.binding(), Date.now()] as const;
+      const result = (changed: number | bigint) => {
+        this.notices.set(admin, changed ? "updated" : "missing");
+        return redirect("/admin/clients");
+      };
+      if (path === "/admin/permissions") {
+        // OAuth grants can only be narrowed. Additional scopes require new consent.
+        const grant = this.db
+          .prepare(
+            "SELECT COALESCE(scope,'read') AS scope FROM grants LEFT JOIN grant_scopes USING(id) WHERE id=? AND binding=? AND expires>?",
+          )
+          .get(...args);
+        if (!grant) return result(0);
+        const current = this.selected(String(grant.scope));
+        if (scopes.some((s) => !current.includes(s))) return error("invalid_scope");
+        return result(
+          this.db.prepare("INSERT OR REPLACE INTO grant_scopes VALUES (?,?)").run(id, scope)
+            .changes,
+        );
+      }
+      const action = p.get("action") || "create";
+      if (action === "toggle")
+        return result(
+          this.db
+            .prepare("UPDATE devices SET enabled=1-enabled WHERE id=? AND binding=? AND expires>?")
+            .run(...args).changes,
+        );
+      const token = "imb_" + nonce();
+      const expires = Date.now() + 180 * 86400000;
+      if (action === "rotate") {
+        const row = this.db
+          .prepare(
+            "UPDATE devices SET access=?,expires=? WHERE id=? AND binding=? AND expires>? RETURNING name",
+          )
+          .get(digest(token), expires, ...args);
+        return row ? deviceCreated(String(row.name), token, this.resource) : result(0);
+      }
+      if (!name || name.length > 48 || /[\x00-\x1f]/.test(name)) return error();
+      if (action === "edit")
+        return result(
+          this.db
+            .prepare("UPDATE devices SET name=?,scope=? WHERE id=? AND binding=? AND expires>?")
+            .run(name, scope, ...args).changes,
+        );
+      if (action !== "create") return error();
+      this.db.prepare("DELETE FROM devices WHERE expires<=?").run(Date.now());
+      this.db
+        .prepare("INSERT INTO devices (id,name,access,scope,expires,binding) VALUES (?,?,?,?,?,?)")
+        .run(nonce(), name, digest(token), scope, expires, this.binding());
+      return deviceCreated(name, token, this.resource);
+    }
     if (path === "/admin/revoke" || path === "/admin/check") {
       if (!this.admins.has(admin)) return error("access_denied", 403);
       if (path === "/admin/revoke") {
         const result = this.db
-          .prepare("DELETE FROM grants WHERE id=? AND binding=? AND expires>?")
+          .prepare(
+            p.get("kind") === "device"
+              ? "DELETE FROM devices WHERE id=? AND binding=? AND expires>?"
+              : "DELETE FROM grants WHERE id=? AND binding=? AND expires>?",
+          )
           .run(p.get("id") || "", this.binding(), Date.now());
         this.notices.set(admin, result.changes ? "revoked" : "missing");
         return redirect("/admin/clients");
@@ -294,7 +406,8 @@ export class BrowserLogin {
     this.tickets.delete(t);
     const code = nonce(),
       dest = new URL(rec.callback);
-    this.codes.set(digest(code), { ...rec, expires: Date.now() + 60000 });
+    const scopes = rec.scopes.filter((s) => s === "read" || p.get(s) === "on");
+    this.codes.set(digest(code), { ...rec, scopes, expires: Date.now() + 60000 });
     dest.searchParams.set("code", code);
     dest.searchParams.set("iss", this.issuer);
     if (rec.state) dest.searchParams.set("state", rec.state);
@@ -315,7 +428,7 @@ export class BrowserLogin {
         return json({
           resource: this.resource,
           authorization_servers: [root],
-          scopes_supported: ["read"],
+          scopes_supported: [...this.cfg.permissions],
           bearer_methods_supported: ["header"],
         });
       if (path === "/.well-known/oauth-authorization-server")
@@ -326,7 +439,7 @@ export class BrowserLogin {
           registration_endpoint: root + "/register",
           token_endpoint: root + "/token",
           token_endpoint_auth_methods_supported: ["none"],
-          scopes_supported: ["read"],
+          scopes_supported: [...this.cfg.permissions],
           response_types_supported: ["code"],
           grant_types_supported: ["authorization_code", "refresh_token"],
           code_challenge_methods_supported: ["S256"],
@@ -338,16 +451,22 @@ export class BrowserLogin {
         this.notices.delete(admin);
         const grants = this.db
           .prepare(
-            "SELECT id,callback,expires FROM grants WHERE expires>? AND binding=? ORDER BY expires DESC",
+            "SELECT id,callback,expires,COALESCE(scope,'read') AS scope FROM grants LEFT JOIN grant_scopes USING(id) WHERE expires>? AND binding=? ORDER BY expires DESC",
+          )
+          .all(Date.now(), this.binding()) as unknown as Grant[];
+        const devices = this.db
+          .prepare(
+            "SELECT id,name,expires,scope,enabled FROM devices WHERE expires>? AND binding=? ORDER BY expires DESC",
           )
           .all(Date.now(), this.binding()) as unknown as Grant[];
         return dashboard(
           this.resource,
           this.cfg.prefix,
-          grants,
+          [...grants, ...devices],
           path as Screen,
           notice,
           this.cfg.origin,
+          this.cfg.permissions,
         );
       }
       if (path !== "/authorize") return error("not_found", 404);
@@ -386,7 +505,13 @@ export class BrowserLogin {
     if (new Set(p.keys()).size !== Array.from(p.keys()).length) return error();
     if (path === "/token" || path === "/authorize") {
       if (p.has("resource") && p.get("resource") !== this.resource) return error("invalid_target");
-      if (p.get("scope") && p.get("scope") !== "read") return error("invalid_scope");
+      const requested = p.get("scope")?.split(" ");
+      if (
+        requested &&
+        (!requested.includes("read") ||
+          requested.some((s) => !this.cfg.permissions.has(s as Scope)))
+      )
+        return error("invalid_scope");
     }
     return req.method === "GET" ? this.authorize(p) : this.form(path, p, admin);
   }

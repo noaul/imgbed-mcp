@@ -1,5 +1,7 @@
 import { z } from "zod";
-import { InputError, pathOf, type Settings } from "./config.js";
+import { Buffer } from "node:buffer";
+import { imageFile } from "./images.js";
+import { InputError, MAX_IMAGE, pathOf, type Settings } from "./config.js";
 
 const tags = z.array(z.string());
 const listResponse = z.object({
@@ -29,7 +31,9 @@ function encodePath(id: string) {
     .join("/");
 }
 export function links(origin: string, id: string, alt?: string) {
-  const label = (alt || id.split("/").at(-1)!).replace(/[\\[\]<>]/g, "\\$&").replace(/[\r\n]/g, " ");
+  const label = (alt || id.split("/").at(-1)!)
+    .replace(/[\\[\]<>]/g, "\\$&")
+    .replace(/[\r\n]/g, " ");
   const url = origin + "/file/" + encodePath(pathOf(id));
   return { id, url, markdown: "![" + label + "](" + url + ")" };
 }
@@ -54,10 +58,13 @@ export class ImgBed {
   }
 
   private async json(path: string, query: Record<string, string>, body?: FormData | object) {
-    if (!this.cfg.token && (body || path !== "/api/manage/list")) throw new InputError("仅支持公开列表。");
+    if (!this.cfg.token && (body || path !== "/api/manage/list"))
+      throw new InputError("仅支持公开列表。");
     const url = new URL(path, this.cfg.origin);
     url.search = new URLSearchParams(query).toString();
-    const headers = new Headers(this.cfg.token ? { authorization: "Bearer " + this.cfg.token } : {});
+    const headers = new Headers(
+      this.cfg.token ? { authorization: "Bearer " + this.cfg.token } : {},
+    );
     const form = body instanceof FormData;
     if (body && !form) headers.set("Content-Type", "application/json");
     const fetchFn = this.request;
@@ -109,7 +116,9 @@ export class ImgBed {
       uploadedAtMs: m?.TimeStamp,
       tags: m?.Tags ?? [],
     }));
-    const total = args.recursive ? result.totalCount : (result.directFileCount ?? result.totalCount);
+    const total = args.recursive
+      ? result.totalCount
+      : (result.directFileCount ?? result.totalCount);
     const next = args.start + files.length;
     return {
       files,
@@ -144,6 +153,38 @@ export class ImgBed {
     if (id.split("/").slice(0, -1).join("/") !== folder)
       throw new InputError("上传结果目录异常，请在图床核对。");
     return this.link(this.relative(id), alt || file.name);
+  }
+
+  async download(id: string) {
+    const { url } = this.link(id);
+    const fetchFn = this.request;
+    const response = await fetchFn(url, { redirect: "manual", signal: AbortSignal.timeout(30000) });
+    const type = response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() || "";
+    if (
+      response.status !== 200 ||
+      !response.body ||
+      !["image/png", "image/jpeg", "image/gif", "image/webp"].includes(type) ||
+      Number(response.headers.get("content-length")) > MAX_IMAGE
+    ) {
+      await response.body?.cancel();
+      throw new InputError("未获取到完整图片，请使用 imgbed_link 获取直链。");
+    }
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > MAX_IMAGE) {
+        await reader.cancel();
+        throw new InputError("图片超过 8 MiB，请使用 imgbed_link 获取直链。");
+      }
+      chunks.push(value);
+    }
+    const bytes = Buffer.concat(chunks);
+    imageFile("download." + type.slice(6), bytes);
+    return { url, mimeType: type, data: bytes.toString("base64") };
   }
 
   async check(id: string) {
