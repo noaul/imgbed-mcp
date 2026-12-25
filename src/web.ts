@@ -61,9 +61,28 @@ export function healthResponse(method: string): Response {
   });
 }
 
+export interface AuthGrant {
+  permissions: Set<Scope>;
+  prefix: string;
+  clientName: string;
+}
+
 export interface Login {
   route(req: Request): Promise<Response>;
   permissions(header: string): Set<Scope> | undefined;
+  authenticate?(header: string): AuthGrant | undefined;
+  recordCall?(clientName: string, tool: string, ok: boolean): void;
+  isEnabled?(): boolean;
+}
+
+function extractCalledTool(body: unknown): string | undefined {
+  if (!body || typeof body !== "object") return undefined;
+  const msg = body as Record<string, unknown>;
+  if (msg.method !== "tools/call") return undefined;
+  const params = msg.params;
+  if (!params || typeof params !== "object") return undefined;
+  const name = (params as Record<string, unknown>).name;
+  return typeof name === "string" && name ? name : undefined;
 }
 
 export function createFetchHandler(cfg: Settings, request: typeof fetch = fetch, login?: Login) {
@@ -82,15 +101,30 @@ export function createFetchHandler(cfg: Settings, request: typeof fetch = fetch,
     if (req.headers.has("origin")) {
       return new Response(null, { status: 403, headers: NO_STORE });
     }
+    if (login?.isEnabled && !login.isEnabled()) {
+      return Response.json(
+        { error: "service_disabled", message: "MCP 服务已在系统设置中暂停" },
+        { status: 403, headers: NO_STORE },
+      );
+    }
     const auth = req.headers.get("authorization") ?? "";
-    const staticKey = cfg.key && timingSafeEqual(digest(auth), expected);
-    const permissions = staticKey ? cfg.permissions : login?.permissions(auth);
-    if (!permissions?.size) {
+    const staticKey = Boolean(cfg.key && timingSafeEqual(digest(auth), expected));
+    let grant: AuthGrant | undefined;
+    if (staticKey) {
+      grant = { permissions: cfg.permissions, prefix: cfg.prefix, clientName: "静态密钥" };
+    } else if (login?.authenticate) {
+      grant = login.authenticate(auth);
+    } else if (login) {
+      const perms = login.permissions(auth);
+      if (perms?.size) grant = { permissions: perms, prefix: cfg.prefix, clientName: "客户端" };
+    }
+
+    if (!grant?.permissions.size) {
       return new Response(null, {
         status: 401,
         headers: {
           "WWW-Authenticate": login
-            ? 'Bearer resource_metadata="' +
+            ? 'Bearer realm="mcp", resource_metadata="' +
               cfg.publicUrl +
               '/.well-known/oauth-protected-resource/mcp"'
             : "Bearer",
@@ -117,7 +151,11 @@ export function createFetchHandler(cfg: Settings, request: typeof fetch = fetch,
       return new Response(null, { status, headers: NO_STORE });
     }
 
-    const server = createMcp({ ...cfg, permissions }, request);
+    const calledTool = extractCalledTool(body);
+    const server = createMcp(
+      { ...cfg, permissions: grant.permissions, prefix: grant.prefix },
+      request,
+    );
     const transport = new WebStandardStreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
       enableJsonResponse: true,
@@ -126,6 +164,19 @@ export function createFetchHandler(cfg: Settings, request: typeof fetch = fetch,
     try {
       await server.connect(transport);
       const response = await transport.handleRequest(req, { parsedBody: body });
+      if (calledTool && login?.recordCall) {
+        let ok = response.status >= 200 && response.status < 400;
+        if (ok) {
+          try {
+            const cloned = (await response.clone().json()) as Record<string, unknown>;
+            const resObj = cloned?.result as Record<string, unknown> | undefined;
+            if (cloned?.error || resObj?.isError) ok = false;
+          } catch {
+            // Non-JSON or streaming payload; rely on HTTP status.
+          }
+        }
+        login.recordCall(grant.clientName, calledTool, ok);
+      }
       const headers = new Headers(response.headers);
       headers.set("Cache-Control", "no-store");
       return new Response(response.body, {
@@ -134,6 +185,9 @@ export function createFetchHandler(cfg: Settings, request: typeof fetch = fetch,
         headers,
       });
     } catch {
+      if (calledTool && login?.recordCall) {
+        login.recordCall(grant.clientName, calledTool, false);
+      }
       return new Response(null, { status: 500, headers: NO_STORE });
     } finally {
       await server.close().catch(() => {});

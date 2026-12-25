@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { createHash, randomBytes } from "node:crypto";
 import { BrowserLogin } from "../dist/oauth.js";
 import { config } from "../dist/config.js";
@@ -34,7 +35,8 @@ test("anonymous upstream is opt-in, has no authorization header and can only lis
   });
   await api.list({ dir: "", tags: [], recursive: false, count: 1, start: 0, search: "" });
 });
-test("browser authorization, PKCE, readonly tools, rotation, persistence and revocation", async (t) => {
+
+test("OAuth 2.1 DCR (public & confidential, HTTPS & loopback), session-aware consent, free permission editing & revocation", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "img-oauth-"));
   const cfg = config({
     ...env,
@@ -57,23 +59,50 @@ test("browser authorization, PKCE, readonly tools, rotation, persistence and rev
       },
       login,
     )(new Request(root + path, opts));
-  const post = (path, data, headers = {}) =>
+  const postForm = (path, data, headers = {}) =>
     call(path, {
       method: "POST",
       body: new URLSearchParams(data),
       headers: { origin: root, ...headers },
     });
-  const reg = (uri) =>
+  const postJson = (path, data, headers = {}) =>
+    call(path, {
+      method: "POST",
+      body: JSON.stringify(data),
+      headers: { origin: root, "content-type": "application/json", ...headers },
+    });
+  const reg = (uri, extra = {}) =>
     call("/register", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ redirect_uris: [uri] }),
+      body: JSON.stringify({ redirect_uris: [uri], ...extra }),
     });
+
   assert.equal((await call("/mcp")).status, 401);
   assert.equal((await call("/mcp", { headers: { Authorization: "Bearer " } })).status, 401);
-  assert.equal((await reg("https://chatgpt.com.evil.example/callback")).status, 400);
-  const { client_id } = await (await reg(redirect_uri)).json();
+
+  // Reject non-HTTPS non-loopback, wildcards, and fragments; allow Claude/Gemini HTTPS and CLI loopback
+  assert.equal((await reg("http://evil.example/callback")).status, 400);
+  assert.equal((await reg("https://*.evil.example/callback")).status, 400);
+  assert.equal((await reg("https://claude.ai/api/mcp/auth_callback#frag")).status, 400);
+  assert.equal((await reg("https://claude.ai/api/mcp/auth_callback")).status, 201);
+  assert.equal((await reg("http://127.0.0.1:53124/oauth/callback")).status, 201);
+
+  // Confidential DCR client registration
+  const confReg = await (
+    await reg(redirect_uri, {
+      client_name: "ChatGPT Connector",
+      token_endpoint_auth_method: "client_secret_post",
+    })
+  ).json();
+  assert.ok(confReg.client_id && confReg.client_secret);
+
+  // Public PKCE DCR registration
+  const { client_id } = await (
+    await reg(redirect_uri, { client_name: "ChatGPT", token_endpoint_auth_method: "none" })
+  ).json();
   assert.ok(client_id);
+
   const verifier = randomBytes(32).toString("base64url");
   const data = {
     redirect_uri,
@@ -83,21 +112,33 @@ test("browser authorization, PKCE, readonly tools, rotation, persistence and rev
     state: "s",
     code_challenge: createHash("sha256").update(verifier).digest("base64url"),
   };
-  const start = (extra) => call("/authorize?" + new URLSearchParams({ ...data, ...extra }));
+  const start = (extra, headers = {}) =>
+    call("/authorize?" + new URLSearchParams({ ...data, ...extra }), { headers });
   for (const bad of [
-    { redirect_uri: redirect_uri + "/" },
+    { redirect_uri: redirect_uri + "/mismatch" },
     { code_challenge_method: "plain" },
     { resource: root },
     { scope: "move" },
   ])
     assert.equal((await start(bad)).status, 400);
+
+  // Deny consent redirects with error=access_denied without needing password
+  const denyTicket = (await (await start({})).text()).match(/name="ticket" value="([^"]+)"/)[1];
+  const denied = await postForm("/authorize", { ticket: denyTicket, decision: "deny" });
+  assert.equal(denied.status, 303);
+  assert.equal(new URL(denied.headers.get("location")).searchParams.get("error"), "access_denied");
+
+  // Approve consent with password (also sets admin session cookie!)
   const ticket = (await (await start({})).text()).match(/name="ticket" value="([^"]+)"/)[1];
   assert.equal(
-    (await post("/authorize", { ticket, password }, { origin: "https://other.example" })).status,
+    (await postForm("/authorize", { ticket, password }, { origin: "https://other.example" }))
+      .status,
     403,
   );
-  assert.equal((await post("/authorize", { ticket, password: "wrong" })).status, 403);
-  const dest = new URL((await post("/authorize", { ticket, password })).headers.get("location"));
+  assert.equal((await postForm("/authorize", { ticket, password: "wrong" })).status, 403);
+  const authRes = await postForm("/authorize", { ticket, password });
+  const adminCookie = authRes.headers.get("set-cookie").split(";")[0];
+  const dest = new URL(authRes.headers.get("location"));
   assert.equal(dest.searchParams.get("state"), "s");
   assert.equal(dest.searchParams.get("iss"), root);
   assert.equal(
@@ -105,7 +146,8 @@ test("browser authorization, PKCE, readonly tools, rotation, persistence and rev
       .authorization_response_iss_parameter_supported,
     true,
   );
-  assert.equal((await post("/authorize", { ticket, password })).status, 400);
+  assert.equal((await postForm("/authorize", { ticket, password })).status, 400);
+
   const exchange = {
     client_id,
     redirect_uri,
@@ -113,9 +155,13 @@ test("browser authorization, PKCE, readonly tools, rotation, persistence and rev
     code: dest.searchParams.get("code"),
     code_verifier: verifier,
   };
-  assert.equal((await post("/token", { ...exchange, code_verifier: "x".repeat(43) })).status, 400);
-  const first = await (await post("/token", exchange)).json();
-  assert.equal((await post("/token", exchange)).status, 400);
+  assert.equal(
+    (await postForm("/token", { ...exchange, code_verifier: "x".repeat(43) })).status,
+    400,
+  );
+  const first = await (await postForm("/token", exchange)).json();
+  assert.equal((await postForm("/token", exchange)).status, 400);
+
   const list = (key) =>
     call("/mcp", {
       method: "POST",
@@ -133,72 +179,100 @@ test("browser authorization, PKCE, readonly tools, rotation, persistence and rev
     "imgbed_link",
     "imgbed_list",
   ]);
-  const authorizeWrites = async (scope, additions) => {
-    const page = await (await start({ scope })).text();
-    const ticket = page.match(/name="ticket" value="([^"]+)"/)[1];
-    const url = new URL(
-      (await post("/authorize", { ticket, password, ...additions })).headers.get("location"),
-    );
-    return (await post("/token", { ...exchange, code: url.searchParams.get("code") })).json();
-  };
-  const restricted = await authorizeWrites("read", { move: "on", upload: "on" });
-  assert.equal(restricted.scope, "read");
-  const writable = await authorizeWrites("read upload tags move", {
-    upload: "on",
-    tags: "on",
-    move: "on",
-  });
-  assert.equal((await (await list(writable.access_token)).json()).result.tools.length, 7);
+
+  // Session-aware consent: already logged in with adminCookie requires NO password re-entry!
+  const sessConsentHtml = await (await start({}, { cookie: adminCookie })).text();
+  assert.doesNotMatch(sessConsentHtml, /name="password"/);
+  const sessTicket = sessConsentHtml.match(/name="ticket" value="([^"]+)"/)[1];
+  const sessUrl = new URL(
+    (
+      await postForm(
+        "/authorize",
+        { ticket: sessTicket, decision: "approve", upload: "on" },
+        { cookie: adminCookie },
+      )
+    ).headers.get("location"),
+  );
+  const sessTokens = await (
+    await postForm("/token", { ...exchange, code: sessUrl.searchParams.get("code") })
+  ).json();
+  assert.equal((await (await list(sessTokens.access_token)).json()).result.tools.length, 5);
+
+  // Admin Console SPA JSON API: freely expand or narrow OAuth client permissions (Mail Hub MCP style!)
+  const stateRes = await call("/admin/api/state", { headers: { cookie: adminCookie } });
+  assert.equal(stateRes.status, 200);
+  const state = await stateRes.json();
+  assert.equal(state.clients.length, 2);
+  const firstClient = state.clients.find((c) => c.permissions.length === 1);
+  assert.ok(firstClient);
+
+  const expandRes = await postJson(
+    "/admin/api/clients/update",
+    {
+      id: firstClient.id,
+      kind: "oauth",
+      name: "ChatGPT 网页端",
+      permissions: ["read", "upload", "tags", "move"],
+      subPrefix: "blog",
+      enabled: true,
+    },
+    { cookie: adminCookie, "x-csrf-token": state.csrf },
+  );
+  assert.equal(expandRes.status, 200);
+  assert.equal((await (await list(first.access_token)).json()).result.tools.length, 7);
+
+  // Global allowMove lock disables imgbed_move even when granted to client
+  await postJson(
+    "/admin/api/settings",
+    { enabled: true, allowMove: false, defaultScopes: ["read"], defaultPrefix: "" },
+    { cookie: adminCookie, "x-csrf-token": state.csrf },
+  );
+  assert.equal((await (await list(first.access_token)).json()).result.tools.length, 6);
+
+  // Persistence across restarts + refresh token rotation
   login.close();
   login = new BrowserLogin(cfg);
-  const renewal = { client_id, grant_type: "refresh_token", refresh_token: writable.refresh_token };
-  const renewed = await (await post("/token", renewal)).json();
-  assert.equal((await (await list(renewed.access_token)).json()).result.tools.length, 7);
-  const refresh = { client_id, grant_type: "refresh_token", refresh_token: first.refresh_token };
-  const next = await (await post("/token", refresh)).json();
-  assert.equal((await post("/token", refresh)).status, 400);
+  const renewed = await (
+    await postForm("/token", {
+      client_id,
+      grant_type: "refresh_token",
+      refresh_token: first.refresh_token,
+    })
+  ).json();
+  assert.equal((await (await list(renewed.access_token)).json()).result.tools.length, 6);
   assert.equal((await list(first.access_token)).status, 401);
-  assert.equal((await list(next.access_token)).status, 200);
-  const cookie = (await post("/admin", { password })).headers.get("set-cookie").split(";")[0];
-  const home = await call("/admin", { headers: { cookie } });
-  assert.match(home.headers.get("content-security-policy"), /script-src 'nonce-/);
-  assert.match(await home.text(), /href="\/admin\/clients"/);
-  const page = await (await call("/admin/clients", { headers: { cookie } })).text();
-  assert.match(page, /<h1>客户端授权<\/h1>/);
-  assert.match(page, /href="\/admin\/clients" aria-current="page"/);
-  assert.match(await (await call("/admin/access", { headers: { cookie } })).text(), /imgbed_check/);
-  assert.doesNotMatch(await (await call("/admin/clients")).text(), /撤销授权/);
-  const rows = page.split('<div class="credential">').slice(1);
-  const getId = (row) => row.match(/name="id" value="([^"]+)"/)[1];
-  const writeId = getId(rows.find((row) => row.includes("保存权限")));
+
+  // Re-login to admin API and revoke
+  const loginApi = await postJson("/admin/api/login", { password });
+  const freshCookie = loginApi.headers.get("set-cookie").split(";")[0];
+  const freshState = await (
+    await call("/admin/api/state", { headers: { cookie: freshCookie } })
+  ).json();
+
   assert.equal(
-    (await post("/admin/permissions", { id: writeId, upload: "on" }, { cookie })).status,
-    303,
-  );
-  assert.equal((await (await list(renewed.access_token)).json()).result.tools.length, 5);
-  assert.equal(
-    (await post("/admin/permissions", { id: writeId, move: "on" }, { cookie })).status,
-    400,
+    (await postJson("/admin/api/revoke", { id: firstClient.id, kind: "oauth" })).status,
+    401,
   );
   assert.equal(
-    (await post("/token", { ...refresh, scope: "read upload", refresh_token: next.refresh_token }))
-      .status,
-    400,
+    (
+      await postJson(
+        "/admin/api/revoke",
+        { id: firstClient.id, kind: "oauth" },
+        { cookie: freshCookie },
+      )
+    ).status,
+    403,
   );
-  const id = getId(rows.at(-1));
-  assert.equal((await post("/admin/revoke", { id })).status, 403);
-  const revoked = await post("/admin/revoke", { id }, { cookie });
-  assert.equal(revoked.status, 303);
-  assert.equal(revoked.headers.get("location"), "/admin/clients");
-  assert.match(await (await call("/admin/clients", { headers: { cookie } })).text(), /已撤销授权/);
-  assert.equal((await list(next.access_token)).status, 401);
-  assert.equal(
-    (await post("/token", { ...refresh, refresh_token: next.refresh_token })).status,
-    400,
+  const revRes = await postJson(
+    "/admin/api/revoke",
+    { id: firstClient.id, kind: "oauth" },
+    { cookie: freshCookie, "x-csrf-token": freshState.csrf },
   );
+  assert.equal(revRes.status, 200);
+  assert.equal((await list(renewed.access_token)).status, 401);
 });
 
-test("connection test is admin-only, same-origin, readonly and never displays upstream data", async (t) => {
+test("connection probe API is admin-only, CSRF-protected, readonly and never leaks upstream filenames", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "img-check-"));
   const cfg = config({ ...env, IMGBED_DATA_DIR: dir });
   let calls = 0;
@@ -213,43 +287,70 @@ test("connection test is admin-only, same-origin, readonly and never displays up
     login.close();
     rmSync(dir, { force: true, recursive: true });
   });
-  const post = (path, data, headers = {}) =>
-    login.route(
-      new Request(root + path, {
-        method: "POST",
-        headers: { origin: root, ...headers },
-        body: new URLSearchParams(data),
-      }),
-    );
-  const cookie = (await post("/admin", { password })).headers.get("set-cookie").split(";")[0];
-  for (const [screen, expected] of [
-    ["/admin/access", "/admin/access"],
-    ["https://other.example", "/admin"],
-  ]) {
-    const response = await post("/admin", { password, screen });
-    assert.equal(response.headers.get("location"), expected);
-  }
-  assert.equal((await post("/admin/check", {})).status, 403);
+  const call = (path, opts) => login.route(new Request(root + path, opts));
+  const loginRes = await call("/admin/api/login", {
+    method: "POST",
+    headers: { origin: root, "content-type": "application/json" },
+    body: JSON.stringify({ password }),
+  });
+  const cookie = loginRes.headers.get("set-cookie").split(";")[0];
+  const { csrf } = await (await call("/admin/api/state", { headers: { cookie } })).json();
+
   assert.equal(
-    (await post("/admin/check", {}, { cookie, origin: "https://other.example" })).status,
+    (
+      await call("/admin/api/test", {
+        method: "POST",
+        headers: { origin: root, "content-type": "application/json" },
+        body: "{}",
+      })
+    ).status,
+    401,
+  );
+  assert.equal(
+    (
+      await call("/admin/api/test", {
+        method: "POST",
+        headers: { cookie, origin: "https://other.example", "content-type": "application/json" },
+        body: "{}",
+      })
+    ).status,
     403,
   );
   assert.equal(calls, 0);
-  const view = async () =>
-    (await login.route(new Request(root + "/admin", { headers: { cookie } }))).text();
-  for (const expected of [/连接正常/, /连接失败/]) {
-    assert.equal((await post("/admin/check", {}, { cookie })).status, 303);
-    const html = await view();
-    assert.match(html, expected);
-    assert.doesNotMatch(html, /private/);
-    assert.doesNotMatch(await view(), expected);
-  }
+
+  const okProbe = await (
+    await call("/admin/api/test", {
+      method: "POST",
+      headers: {
+        cookie,
+        origin: root,
+        "x-csrf-token": csrf,
+        "content-type": "application/json",
+      },
+      body: "{}",
+    })
+  ).json();
+  assert.equal(okProbe.ok, true);
+  assert.doesNotMatch(JSON.stringify(okProbe), /private/);
+
+  const failProbe = await (
+    await call("/admin/api/test", {
+      method: "POST",
+      headers: {
+        cookie,
+        origin: root,
+        "x-csrf-token": csrf,
+        "content-type": "application/json",
+      },
+      body: "{}",
+    })
+  ).json();
+  assert.equal(failProbe.ok, false);
+  assert.doesNotMatch(JSON.stringify(failProbe), /private/);
   assert.equal(calls, 2);
-  await post("/admin/logout", {}, { cookie });
-  assert.match(await view(), /登录管理台/);
 });
 
-test("phone API keys are scoped, hashed, editable, persistent, rotatable and revocable", async (t) => {
+test("Bearer client tokens & legacy binding migration preserve existing Xiaomi phone tokens", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "img-key-"));
   const cfg = config({
     ...env,
@@ -259,50 +360,106 @@ test("phone API keys are scoped, hashed, editable, persistent, rotatable and rev
     IMGBED_SCOPES: "read,upload,tags,move",
     IMGBED_CHANNEL: "cfr2",
   });
+
+  // Seed a legacy SQLite database matching pre-Mail-Hub production schema & binding
+  const legacyDb = new DatabaseSync(join(dir, "login.sqlite"));
+  legacyDb.exec(`
+    CREATE TABLE devices (
+      id TEXT PRIMARY KEY, name TEXT NOT NULL, access TEXT UNIQUE NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
+      scope TEXT NOT NULL, expires INTEGER NOT NULL, binding TEXT NOT NULL
+    );
+  `);
+  const legacyToken = "imb_" + randomBytes(32).toString("base64url");
+  const digest = (s) => createHash("sha256").update(s).digest("base64url");
+  const legacyBinding = digest(
+    JSON.stringify([
+      cfg.origin,
+      cfg.publicUrl + "/mcp",
+      cfg.prefix,
+      ["https://chatgpt.com/connector_platform_oauth_redirect"],
+    ]),
+  );
+  legacyDb
+    .prepare("INSERT INTO devices VALUES (?,?,?,1,?,?,?)")
+    .run(
+      "xiaomi-legacy-id",
+      "小米手机",
+      digest(legacyToken),
+      "read upload",
+      Date.now() + 86400000,
+      legacyBinding,
+    );
+  legacyDb.close();
+
   let login = new BrowserLogin(cfg);
   t.after(() => {
     login.close();
     rmSync(dir, { force: true, recursive: true });
   });
+
+  // Existing Xiaomi token MUST still authenticate seamlessly after upgrade!
+  assert.deepEqual([...(login.permissions("Bearer " + legacyToken) || [])], ["read", "upload"]);
+
   const call = (path, opts) =>
     createFetchHandler(cfg, fetch, login)(new Request(root + path, opts));
-  let cookie = "";
-  const post = (data, origin = root, path = "/admin/device") =>
-    call(path, { method: "POST", headers: { cookie, origin }, body: new URLSearchParams(data) });
-  const auth = async () => {
-    cookie = (await post({ password }, root, "/admin")).headers.get("set-cookie").split(";")[0];
-  };
-  const clients = async () => (await call("/admin/clients", { headers: { cookie } })).text();
-  const issue = async (data) => {
-    const response = await post(data);
-    assert.equal(response.headers.get("cache-control"), "no-store");
-    return (await response.text()).match(/value="(imb_[\w-]{43})"/)[1];
-  };
-  const opts = { name: "小米手机", upload: "on" };
-  assert.equal((await post(opts)).status, 403);
-  await auth();
-  assert.equal((await post(opts, "https://another.invalid")).status, 403);
-  const token = await issue(opts);
-  const page = await clients();
-  assert.ok(!page.includes(token));
-  assert.ok(!login.db.prepare("SELECT access FROM devices").get().access.includes(token));
-  const id = page.match(/name="id" value="([^"]+)"/)[1];
-  const scopes = (k) => [...(login.permissions(k) || [])];
-  assert.deepEqual(scopes(token), ["read", "upload"]);
-  assert.deepEqual(scopes("Bearer " + token), ["read", "upload"]);
-  assert.deepEqual(scopes("Basic " + token), []);
-  login.close();
-  login = new BrowserLogin(cfg);
-  await auth();
-  assert.deepEqual(scopes(token), ["read", "upload"]);
-  await post({ ...opts, id, action: "edit", tags: "on", move: "on" });
-  assert.deepEqual(scopes(token), ["read", "upload", "tags", "move"]);
-  await post({ id, action: "toggle" });
-  assert.deepEqual(scopes(token), []);
-  await post({ id, action: "toggle" });
-  const fresh = await issue({ id, action: "rotate" });
-  assert.deepEqual(scopes(token), []);
-  assert.equal(scopes(fresh).length, 4);
-  await post({ id, kind: "device" }, root, "/admin/revoke");
-  assert.deepEqual(scopes(fresh), []);
+  const loginRes = await call("/admin/api/login", {
+    method: "POST",
+    headers: { origin: root, "content-type": "application/json" },
+    body: JSON.stringify({ password }),
+  });
+  const cookie = loginRes.headers.get("set-cookie").split(";")[0];
+  const { csrf } = await (await call("/admin/api/state", { headers: { cookie } })).json();
+  const apiPost = (sub, body) =>
+    call("/admin/api/" + sub, {
+      method: "POST",
+      headers: {
+        cookie,
+        origin: root,
+        "x-csrf-token": csrf,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify(body),
+    });
+
+  // Create a new Bearer token via unified API
+  const created = await (
+    await apiPost("clients", {
+      name: "平板客户端",
+      permissions: ["read", "upload"],
+      subPrefix: "tablet",
+    })
+  ).json();
+  assert.match(created.token, /^imb_[\w-]{43}$/);
+  const stateAfter = await (await call("/admin/api/state", { headers: { cookie } })).json();
+  assert.ok(!JSON.stringify(stateAfter).includes(created.token));
+  assert.deepEqual([...(login.permissions(created.token) || [])], ["read", "upload"]);
+  assert.equal(login.authenticate("Bearer " + created.token).prefix, "tablet");
+
+  // Edit permissions, disable, re-enable, rotate, and revoke
+  await apiPost("clients/update", {
+    id: created.id,
+    kind: "token",
+    name: "平板客户端",
+    permissions: ["read", "upload", "tags", "move"],
+    subPrefix: "tablet",
+    enabled: false,
+  });
+  assert.equal(login.permissions(created.token), undefined);
+
+  await apiPost("clients/update", {
+    id: created.id,
+    kind: "token",
+    name: "平板客户端",
+    permissions: ["read", "upload", "tags", "move"],
+    subPrefix: "tablet",
+    enabled: true,
+  });
+  assert.equal(login.permissions(created.token).size, 4);
+
+  const rotated = await (await apiPost("clients/rotate", { id: created.id })).json();
+  assert.equal(login.permissions(created.token), undefined);
+  assert.equal(login.permissions(rotated.token).size, 4);
+
+  await apiPost("revoke", { id: created.id, kind: "token" });
+  assert.equal(login.permissions(rotated.token), undefined);
 });

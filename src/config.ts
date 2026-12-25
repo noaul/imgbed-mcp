@@ -33,6 +33,32 @@ export function pathOf(value: string, directory = false) {
   return value;
 }
 
+export function joinPrefix(rootPrefix: string, subPrefix: string): string {
+  const cleanRoot = pathOf(rootPrefix.trim(), true);
+  const cleanSub = pathOf(subPrefix.trim().replace(/^\/+|\/+$/g, ""), true);
+  if (!cleanRoot) return cleanSub;
+  if (!cleanSub) return cleanRoot;
+  return pathOf(`${cleanRoot}/${cleanSub}`, true);
+}
+
+export function validateCallbackUri(raw: string): {
+  uri: string;
+  host: string;
+  isLoopback: boolean;
+} {
+  if (!raw || raw.length > 2048 || raw.includes("*") || raw.includes("#") || !URL.canParse(raw)) {
+    throw new InputError("请配置准确的 HTTPS 或本机回环回调地址。");
+  }
+  const url = new URL(raw);
+  const isLoopback =
+    url.protocol === "http:" &&
+    (url.hostname === "127.0.0.1" || url.hostname === "localhost" || url.hostname === "[::1]");
+  if ((url.protocol !== "https:" && !isLoopback) || url.username || url.password || url.hash) {
+    throw new InputError("请配置准确的 HTTPS 或本机回环回调地址。");
+  }
+  return { uri: url.toString(), host: url.host, isLoopback };
+}
+
 function parsePublicOrigin(raw?: string): string | undefined {
   const trimmed = raw?.trim();
   if (!trimmed) return undefined;
@@ -98,11 +124,13 @@ export function config(env: Record<string, string | undefined>) {
   const permissions = new Set(
     z.array(scopeEnum).parse((env.IMGBED_SCOPES || "read").split(",").map((x) => x.trim())),
   );
-  const callbacks = (
-    env.MCP_REDIRECT_URIS || "https://chatgpt.com/connector_platform_oauth_redirect"
-  )
-    .split(",")
-    .map((x) => x.trim());
+  const rawCallbacks = env.MCP_REDIRECT_URIS?.trim() || "";
+  const callbacks = rawCallbacks
+    ? rawCallbacks
+        .split(",")
+        .map((x) => x.trim())
+        .filter(Boolean)
+    : [];
   if (publicRead && (permissions.size !== 1 || !permissions.has("read"))) {
     throw new InputError("公开图床模式仅支持 read。");
   }
@@ -111,16 +139,10 @@ export function config(env: Record<string, string | undefined>) {
       throw new InputError("网页授权需要 HTTPS 的 MCP_PUBLIC_URL 和 read 权限。");
     }
     for (const uri of callbacks) {
-      const url = new URL(uri);
-      if (
-        url.protocol !== "https:" ||
-        url.username ||
-        url.password ||
-        uri.includes("#") ||
-        url.search ||
-        url.href !== uri
-      )
+      const parsed = validateCallbackUri(uri);
+      if (parsed.uri !== uri || new URL(uri).search) {
         throw new InputError("请配置准确的 HTTPS 回调地址。");
+      }
     }
   }
   if (mode === "http" && env.IMGBED_LOCAL_DIR)
