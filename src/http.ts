@@ -5,7 +5,7 @@ import type { Settings } from "./config.js";
 import { createFetchHandler } from "./web.js";
 
 export function httpServer(cfg: Settings, request: typeof fetch = fetch) {
-  const login = cfg.adminPassword ? new BrowserLogin(cfg) : undefined;
+  const login = cfg.adminPassword ? new BrowserLogin(cfg, request) : undefined;
   const handle = createFetchHandler(cfg, request, login);
   const server = createServer(
     { requestTimeout: 30000 },

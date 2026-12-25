@@ -139,13 +139,74 @@ test("browser authorization, PKCE, readonly tools, rotation, persistence and rev
   assert.equal((await list(first.access_token)).status, 401);
   assert.equal((await list(next.access_token)).status, 200);
   const cookie = (await post("/admin", { password })).headers.get("set-cookie").split(";")[0];
-  const page = await (await call("/admin", { headers: { cookie } })).text();
+  const home = await call("/admin", { headers: { cookie } });
+  assert.match(home.headers.get("content-security-policy"), /script-src 'nonce-/);
+  assert.match(await home.text(), /href="\/admin\/clients"/);
+  const page = await (await call("/admin/clients", { headers: { cookie } })).text();
+  assert.match(page, /<h1>客户端授权<\/h1>/);
+  assert.match(page, /href="\/admin\/clients" aria-current="page"/);
+  assert.match(await (await call("/admin/access", { headers: { cookie } })).text(), /imgbed_check/);
+  assert.doesNotMatch(await (await call("/admin/clients")).text(), /撤销授权/);
   const id = page.match(/name="id" value="([^"]+)"/)[1];
   assert.equal((await post("/admin/revoke", { id })).status, 403);
-  assert.equal((await post("/admin/revoke", { id }, { cookie })).status, 303);
+  const revoked = await post("/admin/revoke", { id }, { cookie });
+  assert.equal(revoked.status, 303);
+  assert.equal(revoked.headers.get("location"), "/admin/clients");
+  assert.match(await (await call("/admin/clients", { headers: { cookie } })).text(), /已撤销授权/);
   assert.equal((await list(next.access_token)).status, 401);
   assert.equal(
     (await post("/token", { ...refresh, refresh_token: next.refresh_token })).status,
     400,
   );
+});
+
+test("connection test is admin-only, same-origin, readonly and never displays upstream data", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "img-check-"));
+  const cfg = config({ ...env, IMGBED_DATA_DIR: dir });
+  let calls = 0;
+  const login = new BrowserLogin(cfg, async (url, opts) => {
+    assert.equal(url.pathname, "/api/manage/list");
+    assert.equal(opts.method, "GET");
+    assert.equal(url.searchParams.get("count"), "1");
+    if (++calls === 1) return Response.json({ files: [{ name: "private.png" }], totalCount: 1 });
+    throw new Error("private failure");
+  });
+  t.after(() => {
+    login.close();
+    rmSync(dir, { force: true, recursive: true });
+  });
+  const post = (path, data, headers = {}) =>
+    login.route(
+      new Request(root + path, {
+        method: "POST",
+        headers: { origin: root, ...headers },
+        body: new URLSearchParams(data),
+      }),
+    );
+  const cookie = (await post("/admin", { password })).headers.get("set-cookie").split(";")[0];
+  for (const [screen, expected] of [
+    ["/admin/access", "/admin/access"],
+    ["https://other.example", "/admin"],
+  ]) {
+    const response = await post("/admin", { password, screen });
+    assert.equal(response.headers.get("location"), expected);
+  }
+  assert.equal((await post("/admin/check", {})).status, 403);
+  assert.equal(
+    (await post("/admin/check", {}, { cookie, origin: "https://other.example" })).status,
+    403,
+  );
+  assert.equal(calls, 0);
+  const view = async () =>
+    (await login.route(new Request(root + "/admin", { headers: { cookie } }))).text();
+  for (const expected of [/连接正常/, /连接失败/]) {
+    assert.equal((await post("/admin/check", {}, { cookie })).status, 303);
+    const html = await view();
+    assert.match(html, expected);
+    assert.doesNotMatch(html, /private/);
+    assert.doesNotMatch(await view(), expected);
+  }
+  assert.equal(calls, 2);
+  await post("/admin/logout", {}, { cookie });
+  assert.match(await view(), /登录管理台/);
 });

@@ -3,7 +3,15 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { Settings } from "./config.js";
-import { dashboard, promptLogin, type Grant } from "./console.js";
+import { ImgBed } from "./client.js";
+import {
+  dashboard,
+  promptLogin,
+  screens,
+  type Grant,
+  type Screen,
+  type Notice,
+} from "./console.js";
 
 const nonce = () => randomBytes(32).toString("base64url");
 const hash = (s: string) => createHash("sha256").update(s).digest();
@@ -64,10 +72,14 @@ export class BrowserLogin {
   private tickets = new Map<string, RequestData>();
   private codes = new Map<string, RequestData>();
   private admins = new Map<string, number>();
+  private notices = new Map<string, Notice>();
   private failures: number[] = [];
   private registrations: number[] = [];
 
-  constructor(private cfg: Settings) {
+  constructor(
+    private cfg: Settings,
+    private request: typeof fetch = fetch,
+  ) {
     if (!cfg.publicUrl || !cfg.adminPassword) throw new Error("OAuth configuration missing");
     this.issuer = cfg.publicUrl;
     this.resource = this.issuer + "/mcp";
@@ -223,19 +235,43 @@ export class BrowserLogin {
     const now = Date.now();
     for (const map of [this.tickets, this.codes])
       for (const [k, v] of map) if (v.expires <= now) map.delete(k);
-    for (const [k, v] of this.admins) if (v <= now) this.admins.delete(k);
+    for (const [k, v] of this.admins)
+      if (v <= now) {
+        this.admins.delete(k);
+        this.notices.delete(k);
+      }
     this.failures = this.failures.filter((x) => now - x < 60000);
     this.registrations = this.registrations.filter((x) => now - x < 60000);
   }
-  private form(path: string, p: URLSearchParams, admin: string) {
+  private async form(path: string, p: URLSearchParams, admin: string) {
     if (path === "/token") return this.token(p);
     if (path === "/admin/logout") {
       this.admins.delete(admin);
+      this.notices.delete(admin);
       return redirect("/admin", "");
     }
-    if (path === "/admin/revoke") {
+    if (path === "/admin/revoke" || path === "/admin/check") {
       if (!this.admins.has(admin)) return error("access_denied", 403);
-      this.db.prepare("DELETE FROM grants WHERE id=?").run(p.get("id") || "");
+      if (path === "/admin/revoke") {
+        const result = this.db
+          .prepare("DELETE FROM grants WHERE id=? AND binding=? AND expires>?")
+          .run(p.get("id") || "", this.binding(), Date.now());
+        this.notices.set(admin, result.changes ? "revoked" : "missing");
+        return redirect("/admin/clients");
+      }
+      try {
+        await new ImgBed(this.cfg, this.request).list({
+          dir: "",
+          search: "",
+          tags: [],
+          recursive: false,
+          start: 0,
+          count: 1,
+        });
+        this.notices.set(admin, "success");
+      } catch {
+        this.notices.set(admin, "failed");
+      }
       return redirect("/admin");
     }
     if (path !== "/authorize" && path !== "/admin") return error("not_found", 404);
@@ -247,8 +283,10 @@ export class BrowserLogin {
     if (path === "/admin") {
       const key = nonce();
       this.admins.delete(admin);
+      this.notices.delete(admin);
       this.admins.set(digest(key), Date.now() + 1800000);
-      return redirect("/admin", key);
+      const screen = p.get("screen") || "/admin";
+      return redirect(Object.hasOwn(screens, screen) ? screen : "/admin", key);
     }
     const t = p.get("ticket") || "",
       rec = this.tickets.get(t);
@@ -294,14 +332,23 @@ export class BrowserLogin {
           code_challenge_methods_supported: ["S256"],
         });
       if (path === "/") return redirect("/admin");
-      if (path === "/admin") {
-        if (!this.admins.has(admin)) return promptLogin(this.cfg.prefix);
+      if (Object.hasOwn(screens, path)) {
+        if (!this.admins.has(admin)) return promptLogin(this.cfg.prefix, undefined, path as Screen);
+        const notice = this.notices.get(admin);
+        this.notices.delete(admin);
         const grants = this.db
           .prepare(
             "SELECT id,callback,expires FROM grants WHERE expires>? AND binding=? ORDER BY expires DESC",
           )
           .all(Date.now(), this.binding()) as unknown as Grant[];
-        return dashboard(this.resource, this.cfg.prefix, grants);
+        return dashboard(
+          this.resource,
+          this.cfg.prefix,
+          grants,
+          path as Screen,
+          notice,
+          this.cfg.origin,
+        );
       }
       if (path !== "/authorize") return error("not_found", 404);
     } else if (req.method !== "POST") return error("method_not_allowed", 405);

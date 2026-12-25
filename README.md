@@ -12,7 +12,7 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/console-dark.png">
-  <img alt="ImgBed MCP 客户端授权与访问范围，示例数据" src="docs/screenshots/console-light.png">
+  <img alt="ImgBed MCP 管理台概览，示例数据" src="docs/screenshots/console-light.png">
 </picture>
 
 ## ChatGPT 网页版接入
@@ -28,7 +28,7 @@ IMGBED_SCOPES=read
 
 1. 按第 3 节启动服务，将独立域名反代到网关，保留请求头和完整路径。关闭授权路径的查询串日志与缓存。检查 /healthz 和 /.well-known/oauth-authorization-server。
 2. 在支持远程 MCP 的 ChatGPT 工作区添加 https://mcp.example.org/mcp，选择 OAuth 动态注册，可选的客户端 ID 和密钥留空。核对回调地址、图床目录后，在网关页输入管理员密码并确认。
-3. 打开 /admin 查看或撤销授权。网页授权仅开放列表、链接和检查工具。管理员可单独配置 MCP_API_KEY 供需要写操作的客户端使用。Workers 版本使用独立 Bearer Key。
+3. 打开 `/admin`，点击「复制地址」获取 MCP 地址，点击「检测连接」确认当前目录可读。进入「客户端授权」(`/admin/clients`) 查看或撤销授权，进入「访问范围」(`/admin/access`) 查看目录和工具。退出管理台会保留客户端授权。网页授权仅开放列表、链接和检查工具。管理员可单独配置 MCP_API_KEY 供需要写操作的客户端使用。Workers 版本使用独立 Bearer Key。
 4. 默认只接受 ChatGPT 的固定 HTTPS 回调。其他回调可通过 MCP_REDIRECT_URIS 显式列出，用逗号分隔，精确匹配且不含查询或锚点。参见 [OpenAI 授权说明](https://developers.openai.com/plugins/build/auth)。
 
 授权服务采用公开客户端动态注册、PKCE S256 与发行者校验。授权码在 60 秒内一次有效。访问令牌最长 1 小时，刷新时轮换令牌，授权总期限 30 天。管理会话有效期 30 分钟。授权记录保存在 Docker 的 oauth 卷，Node 默认为 .imgbed-mcp/login.sqlite，可用 IMGBED_DATA_DIR 自定义。请备份卷和环境文件，限制目录权限。使用单实例服务，重启将清除管理登录和未完成授权。现有授权需在管理台单独撤销。
